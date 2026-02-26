@@ -218,23 +218,11 @@ fn evdev_event_to_rdev_event(
             EV_REL::REL_X => {
                 let dx = event.value as f64;
                 *x += dx;
-                if *x < 0.0 {
-                    *x = 0.0;
-                }
-                if *x > w {
-                    *x = w;
-                }
                 Some(EventType::MouseMove { x: *x, y: *y })
             }
             EV_REL::REL_Y => {
                 let dy = event.value as f64;
                 *y += dy;
-                if *y < 0.0 {
-                    *y = 0.0;
-                }
-                if *y > h {
-                    *y = h;
-                }
                 Some(EventType::MouseMove { x: *x, y: *y })
             }
             EV_REL::REL_HWHEEL => Some(EventType::Wheel {
