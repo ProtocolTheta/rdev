@@ -374,13 +374,15 @@ pub fn filter_map_events<F>(mut func: F) -> io::Result<()>
 where
     F: FnMut(InputEvent) -> (Option<InputEvent>, GrabStatus),
 {
-    let (epoll_fd, mut devices, output_devices) = setup_devices()?;
+    let (epoll_fd, mut devices, mut output_devices) = setup_devices()?;
     let mut inotify = setup_inotify(epoll_fd, &devices)?;
 
-    //grab devices
-    devices
-        .iter_mut()
-        .try_for_each(|device| device.grab(evdev_rs::GrabMode::Grab))?;
+    //grab devices (skip ones that fail, e.g. due to another process holding an exclusive grab)
+    for device in devices.iter_mut() {
+        if let Err(e) = device.grab(evdev_rs::GrabMode::Grab) {
+            eprintln!("Skipping device grab (EVIOCGRAB failed): {}", e);
+        }
+    }
 
     // create buffer for epoll to fill
     let mut epoll_buffer = [epoll::Event::new(epoll::Events::empty(), 0); 4];
@@ -397,7 +399,12 @@ where
                         event.mask.contains(inotify::EventMask::CREATE),
                         "inotify is listening for events other than file creation"
                     );
-                    add_device_to_epoll_from_inotify_event(epoll_fd, event, &mut devices)?;
+                    add_device_to_epoll_from_inotify_event(
+                        epoll_fd,
+                        event,
+                        &mut devices,
+                        &mut output_devices,
+                    )?;
                 }
             } else {
                 // Input device recieved event
@@ -457,20 +464,23 @@ where
 {
     let mut res = Vec::new();
     for entry in read_dir(path)? {
-        let entry = entry?;
-        // /dev/input files are character devices
-        if !entry.file_type()?.is_char_device() {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let is_char = match entry.file_type() {
+            Ok(ft) => ft.is_char_device(),
+            Err(_) => continue,
+        };
+        if !is_char {
             continue;
         }
 
         let path = entry.path();
         let file_name_bytes = match path.file_name() {
             Some(file_name) => file_name.as_bytes(),
-            None => continue, // file_name was "..", should be impossible
+            None => continue,
         };
-        // skip filenames matching "mouse.* or mice".
-        // these files don't play nice with libevdev, not sure why
-        // see: https://askubuntu.com/questions/1043832/difference-between-dev-input-mouse0-and-dev-input-mice
         if file_name_bytes == OsStr::new("mice").as_bytes()
             || file_name_bytes
                 .get(0..=1)
@@ -483,22 +493,21 @@ where
         {
             continue;
         }
-        res.push(File::open(path)?);
+        match File::open(&path) {
+            Ok(file) => res.push(file),
+            Err(e) => {
+                eprintln!("Skipping inaccessible device {:?}: {}", path, e);
+                continue;
+            }
+        }
+    }
+    if res.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Could not open any /dev/input device (permission denied on all devices)",
+        ));
     }
     Ok(res)
-}
-
-fn epoll_watch_all<'a, T>(device_files: T) -> io::Result<RawFd>
-where
-    T: Iterator<Item = &'a File>,
-{
-    let epoll_fd = epoll::create(true)?;
-    // add file descriptors to epoll
-    for (file_idx, file) in device_files.enumerate() {
-        let epoll_event = epoll::Event::new(EPOLLIN, file_idx as u64);
-        epoll::ctl(epoll_fd, EPOLL_CTL_ADD, file.as_raw_fd(), epoll_event)?;
-    }
-    Ok(epoll_fd)
 }
 
 fn inotify_devices() -> io::Result<Inotify> {
@@ -511,35 +520,89 @@ fn add_device_to_epoll_from_inotify_event(
     epoll_fd: RawFd,
     event: inotify::Event<&OsStr>,
     devices: &mut Vec<Device>,
+    output_devices: &mut Vec<UInputDevice>,
 ) -> io::Result<()> {
     let mut device_path = OsString::from(DEV_PATH);
     device_path.push(OsString::from("/"));
     device_path.push(event.name.unwrap());
-    // new plug events
-    let file = File::open(device_path)?;
+    let file = match File::open(&device_path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Skipping hotplugged device {:?}: {}", device_path, e);
+            return Ok(());
+        }
+    };
     let fd = file.as_raw_fd();
-    let device = Device::new_from_fd(file)?;
-    let event = epoll::Event::new(EPOLLIN, devices.len() as u64);
+    let device = match Device::new_from_fd(file) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!(
+                "Skipping hotplugged device {:?} (init failed): {}",
+                device_path, e
+            );
+            return Ok(());
+        }
+    };
+    let output = match UInputDevice::create_from_device(&device) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!(
+                "Skipping hotplugged device {:?} (uinput mirror failed): {}",
+                device_path, e
+            );
+            return Ok(());
+        }
+    };
+    let epoll_event = epoll::Event::new(EPOLLIN, devices.len() as u64);
     devices.push(device);
-    epoll::ctl(epoll_fd, EPOLL_CTL_ADD, fd, event)?;
+    output_devices.push(output);
+    epoll::ctl(epoll_fd, EPOLL_CTL_ADD, fd, epoll_event)?;
     Ok(())
 }
 
 /// Returns tuple of epoll_fd, all devices, and uinput devices, where
 /// uinputdevices is the same length as devices, and each uinput device is
-/// a libevdev copy of its corresponding device.The epoll_fd is level-triggered
+/// a libevdev copy of its corresponding device. The epoll_fd is level-triggered
 /// on any available data in the original devices.
+/// Devices that fail to initialize or create a uinput mirror are skipped.
 fn setup_devices() -> io::Result<(RawFd, Vec<Device>, Vec<UInputDevice>)> {
     let device_files = get_device_files(DEV_PATH)?;
-    let epoll_fd = epoll_watch_all(device_files.iter())?;
-    let devices = device_files
-        .into_iter()
-        .map(Device::new_from_fd)
-        .collect::<io::Result<Vec<Device>>>()?;
-    let output_devices = devices
-        .iter()
-        .map(UInputDevice::create_from_device)
-        .collect::<io::Result<Vec<UInputDevice>>>()?;
+    let epoll_fd = epoll::create(true)?;
+
+    let mut devices = Vec::new();
+    let mut output_devices = Vec::new();
+
+    for file in device_files {
+        let fd = file.as_raw_fd();
+        let device = match Device::new_from_fd(file) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("Skipping device (new_from_fd failed): {}", e);
+                continue;
+            }
+        };
+        let output = match UInputDevice::create_from_device(&device) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("Skipping device (uinput mirror failed): {}", e);
+                continue;
+            }
+        };
+        let idx = devices.len();
+        let epoll_event = epoll::Event::new(EPOLLIN, idx as u64);
+        epoll::ctl(epoll_fd, EPOLL_CTL_ADD, fd, epoll_event)?;
+        devices.push(device);
+        output_devices.push(output);
+    }
+
+    if devices.is_empty() {
+        epoll::close(epoll_fd)?;
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "No input devices could be initialized",
+        ));
+    }
+
     Ok((epoll_fd, devices, output_devices))
 }
 
