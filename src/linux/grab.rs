@@ -3,7 +3,7 @@ use crate::linux::keyboard::Keyboard;
 use crate::rdev::{Button, Event, EventType, GrabError, Key, KeyboardState};
 use epoll::ControlOptions::{EPOLL_CTL_ADD, EPOLL_CTL_DEL};
 use evdev_rs::{
-    enums::{EventCode, EV_KEY, EV_REL},
+    enums::{EventCode, EV_ABS, EV_KEY, EV_REL},
     Device, InputEvent, UInputDevice,
 };
 use inotify::{Inotify, WatchMask};
@@ -192,11 +192,19 @@ fn evdev_event_to_rdev_event(
     event: &InputEvent,
     x: &mut f64,
     y: &mut f64,
-    w: f64,
-    h: f64,
+    _w: f64,
+    _h: f64,
+    abs_x: &mut Option<f64>,
+    abs_y: &mut Option<f64>,
 ) -> Option<EventType> {
     match &event.event_code {
         EventCode::EV_KEY(key) => {
+            // Reset absolute position tracking on finger lift so the next
+            // touch doesn't produce a large jump delta.
+            if *key == EV_KEY::BTN_TOUCH && event.value == 0 {
+                *abs_x = None;
+                *abs_y = None;
+            }
             if let Some(button) = evdev_key_to_rdev_button(key) {
                 // first check if pressed key is a mouse button
                 match event.value {
@@ -210,7 +218,6 @@ fn evdev_event_to_rdev_event(
                     _ => Some(EventType::KeyPress(key)),
                 }
             } else {
-                // if neither mouse button nor keyboard key, return none
                 None
             }
         }
@@ -233,7 +240,42 @@ fn evdev_event_to_rdev_event(
                 delta_x: 0,
                 delta_y: event.value.into(),
             }),
-            // Other EV_REL events cannot be represented by rdev
+            _ => None,
+        },
+        EventCode::EV_ABS(abs) => match abs {
+            EV_ABS::ABS_X | EV_ABS::ABS_MT_POSITION_X => {
+                let new_val = event.value as f64;
+                if let Some(prev) = *abs_x {
+                    let dx = new_val - prev;
+                    *abs_x = Some(new_val);
+                    *x += dx;
+                    Some(EventType::MouseMove { x: *x, y: *y })
+                } else {
+                    *abs_x = Some(new_val);
+                    None
+                }
+            }
+            EV_ABS::ABS_Y | EV_ABS::ABS_MT_POSITION_Y => {
+                let new_val = event.value as f64;
+                if let Some(prev) = *abs_y {
+                    let dy = new_val - prev;
+                    *abs_y = Some(new_val);
+                    *y += dy;
+                    Some(EventType::MouseMove { x: *x, y: *y })
+                } else {
+                    *abs_y = Some(new_val);
+                    None
+                }
+            }
+            EV_ABS::ABS_MT_TRACKING_ID => {
+                // -1 means finger lifted; reset absolute tracking so the
+                // next touch doesn't produce a jump delta.
+                if event.value == -1 {
+                    *abs_x = None;
+                    *abs_y = None;
+                }
+                None
+            }
             _ => None,
         },
         // Other event_codes cannot be represented by rdev,
@@ -303,12 +345,15 @@ where
     let mut y = current_y as f64;
     let w = width as f64;
     let h = height as f64;
+    let mut abs_x: Option<f64> = None;
+    let mut abs_y: Option<f64> = None;
     filter_map_events(|event| {
-        let event_type = match evdev_event_to_rdev_event(&event, &mut x, &mut y, w, h) {
-            Some(rdev_event) => rdev_event,
-            // If we can't convert event, simulate it
-            None => return (Some(event), GrabStatus::Continue),
-        };
+        let event_type =
+            match evdev_event_to_rdev_event(&event, &mut x, &mut y, w, h, &mut abs_x, &mut abs_y) {
+                Some(rdev_event) => rdev_event,
+                // If we can't convert event, simulate it
+                None => return (Some(event), GrabStatus::Continue),
+            };
         let name = kb.add(&event_type);
         let rdev_event = Event {
             time: SystemTime::now(),
